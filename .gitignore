@@ -13,7 +13,7 @@ __pycache__/
 # スクリプト実行時に生成される出力ファイル
 *.csv
 *.npy
-*.npz
+#*.npz
 *.mp4
 animations/
 
@@ -21,5 +21,5 @@ animations/
 *.ini
 
 # 巨大なモデルファイル (Git LFSを使わない場合)
-*.pt
-*.bin
+#*.pt
+#*.bin
