@@ -1,0 +1,25 @@
+# Pythonの仮想環境フォルダ
+venv/
+yolo_env/
+
+# Pythonが自動生成するキャッシュファイル
+__pycache__/
+*.pyc
+
+# IDEやエディタごとの設定ファイル
+.vscode/
+.idea/
+
+# スクリプト実行時に生成される出力ファイル
+*.csv
+*.npy
+*.npz
+*.mp4
+animations/
+
+# 機密情報（もしあれば）
+*.ini
+
+# 巨大なモデルファイル (Git LFSを使わない場合)
+*.pt
+*.bin

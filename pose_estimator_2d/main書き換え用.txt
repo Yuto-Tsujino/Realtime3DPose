@@ -1,0 +1,497 @@
+# main.py
+import config
+import camera_handler
+import pose_estimate # この中に get_all_joints_3d_coordinates などがある想定
+import visualization
+import utils
+import cv2
+import numpy as np
+import torch
+import time
+import threading
+import queue
+import csv
+
+# キューを定義
+frame_queue = queue.Queue(maxsize=1)
+
+# CSVファイルを開く
+csv_file_2d = open("output_keypoints_2d.csv", mode="w", newline="")
+csv_writer_2d = csv.writer(csv_file_2d)
+csv_writer_2d.writerow(["frame_id", "kp_name", "kp_index", "x_2d", "y_2d"])
+
+csv_file_3d = open("output_keypoints_3d.csv", mode="w", newline="")
+csv_writer_3d = csv.writer(csv_file_3d)
+header_3d = ["frame_id", "kp_name", "kp_index", "X_3d", "Y_3d", "Z_3d", "estimated_Z_value"]
+csv_writer_3d.writerow(header_3d)
+
+
+# =================メイン処理 ==================
+def main():
+    frame_id_counter = 0 # フレームIDを管理するカウンター
+
+    # FPS計算のための変数
+    WARMUP_FRAME = 10
+    frame_count = 0
+    total_time = 0
+    start_measurement = False
+
+    model = pose_estimate.load_model(config.MODEL_PATH)
+    cap, image_container = camera_handler.initialize_camera() # image はコンテナオブジェクトと仮定
+
+    # real_distance_s_e と real_distance_e_w は config.bone_real_lengths を使うので不要
+    
+    trajectory = []
+    time.sleep(1)  # 少し待機
+
+    threading.Thread(target=camera_handler.camere_thread_func, args=(cap, image_container, frame_queue), daemon=True).start()
+    
+    print("Starting main loop...")
+    while True:
+        start_time_frame_processing = time.time() # フレーム処理全体の開始時間
+        frame = None
+
+        try:
+            frame = frame_queue.get(timeout=1)  # 待機して取得
+            if frame is None: # スレッド終了シグナルの場合
+                print("Received None from frame queue, exiting main loop.")
+                break
+        except queue.Empty:
+            print("Frame queue timeout. Skipping frame.")
+            continue
+        
+        if config.camera_matrix is None or config.dist_coeffs is None:
+            print("キャリブレーションデータ(camera_matrix or dist_coeffs)が未定義のため、処理を終了します")
+            break
+
+        # undistort frame (もしキャリブレーション済みなら)
+        # frame_undistorted = cv2.undistort(frame, config.camera_matrix, config.dist_coeffs)
+        frame_undistorted = frame # 今回は歪み補正は省略
+
+        imgsz = 192 # YOLOモデルの入力サイズに合わせて
+        results = model(frame_undistorted, imgsz=imgsz, verbose=False) # verbose=Falseでログを減らす
+
+        frame_pose_display = frame_undistorted.copy() # 表示用フレーム
+
+        current_frame_3d_data = [None] * len(config.KP_NAMES) # このフレームの3D座標を格納 (初期値None)
+
+        for result_idx, result in enumerate(results): # 1画像に複数人検出される場合を考慮
+            if result.keypoints is None or len(result.keypoints.xy) == 0:
+                # print(f"No keypoints in result {result_idx}")
+                continue
+
+            # 最初の1人だけ処理する (複数人対応する場合はロジック変更)
+            kpts_xy_tensor = result.keypoints.xy[0] # 最初の人のキーポイント
+            # kpts_conf_tensor = result.keypoints.conf[0] # 信頼度も取得可能
+            
+            kpts_2d_pixels = kpts_xy_tensor.cpu().numpy() # (N, 2) numpy array
+
+            # 2Dキーポイントを辞書形式 (インデックス -> 座標) に変換
+            current_joints_2d_map_indexed = {}
+            for i in range(len(config.KP_NAMES)): # 最大キーポイント数までループ
+                if i < len(kpts_2d_pixels):
+                    # 検出されたキーポイント座標が (0,0) の場合、未検出扱いとするか検討
+                    # YOLOv8 Poseの場合、未検出部位もプレースホルダとして (0,0) を返すことがある
+                    if np.all(kpts_2d_pixels[i] == 0):
+                        current_joints_2d_map_indexed[i] = None # 未検出として扱う
+                    else:
+                        current_joints_2d_map_indexed[i] = kpts_2d_pixels[i]
+                else:
+                    current_joints_2d_map_indexed[i] = None # インデックス範囲外
+
+            # 2DキーポイントをCSVに保存
+            for kp_idx, coords_2d in current_joints_2d_map_indexed.items():
+                kp_name = config.KP_NAMES.get(kp_idx, f"kp_{kp_idx}")
+                if coords_2d is not None:
+                    csv_writer_2d.writerow([frame_id_counter, kp_name, kp_idx, coords_2d[0], coords_2d[1]])
+                else:
+                    csv_writer_2d.writerow([frame_id_counter, kp_name, kp_idx, "NaN", "NaN"])
+
+
+            # 全関節の3D座標を推定
+            estimated_3d_coords_map, final_Z_values_map = pose_estimate.get_all_joints_3d_coordinates(
+                current_joints_2d_map_indexed,
+                config.body_bones,
+                config.bone_real_lengths,
+                config.camera_matrix,
+                config.KP_NAMES
+            )
+            
+            # 結果を pseudo_3d_data およびCSVに保存
+            frame_all_joints_3d = [] # このフレームの、検出された人ひとりの全関節3Dデータ
+            for kp_idx in range(len(config.KP_NAMES)): # config.KP_NAMES の順序で格納
+                coord_3d = estimated_3d_coords_map.get(kp_idx)
+                z_value = final_Z_values_map.get(kp_idx, 1e7)
+                kp_name = config.KP_NAMES.get(kp_idx, f"kp_{kp_idx}")
+
+                if coord_3d is not None:
+                    frame_all_joints_3d.append(coord_3d)
+                    csv_writer_3d.writerow([
+                        frame_id_counter, kp_name, kp_idx, 
+                        coord_3d[0], coord_3d[1], coord_3d[2], z_value
+                    ])
+                else:
+                    frame_all_joints_3d.append(np.array([np.nan, np.nan, np.nan])) # Noneの代わりにNaN配列
+                    csv_writer_3d.writerow([
+                        frame_id_counter, kp_name, kp_idx, 
+                        "NaN", "NaN", "NaN", z_value if z_value < 1e7-1 else "Error"
+                    ])
+            
+            current_frame_3d_data = frame_all_joints_3d # 最初の人のデータで上書き
+
+            # --- 描画処理 ---
+            # 2Dキーポイントの描画 (utils.safe_draw_line や pose_estimate.draw_joints_with_names を使用)
+            # 必要なキーポイントを取得 (存在チェックも兼ねる)
+            kpts_for_draw = {}
+            for name, idx in config.__dict__.items():
+                if name.endswith("_INDEX"):
+                    kp_name_str = name.replace("_INDEX", "").lower()
+                    if idx in current_joints_2d_map_indexed and current_joints_2d_map_indexed[idx] is not None:
+                         kpts_for_draw[kp_name_str] = tuple(map(int, current_joints_2d_map_indexed[idx]))
+
+
+            # 骨格の描画 (例)
+            # 左腕
+            if "left_shoulder" in kpts_for_draw and "left_elbow" in kpts_for_draw:
+                utils.safe_draw_line(frame_pose_display, kpts_for_draw["left_shoulder"], kpts_for_draw["left_elbow"], config.YELLOW, 2)
+            if "left_elbow" in kpts_for_draw and "left_wrist" in kpts_for_draw:
+                utils.safe_draw_line(frame_pose_display, kpts_for_draw["left_elbow"], kpts_for_draw["left_wrist"], config.YELLOW, 2)
+            # 他の部位も同様に描画...
+
+            # 主要な関節名の描画
+            # pose_estimate.draw_joints_with_names(frame_pose_display, kpts_2d_pixels, config.KP_NAMES,
+            #                                     list(range(len(config.KP_NAMES)))) # 全部の名前を描画する場合
+            # 特定のキーポイントだけ名前を描画する場合
+            indices_to_draw_names = [
+                config.LEFT_SHOULDER_INDEX, config.LEFT_ELBOW_INDEX, config.LEFT_WRIST_INDEX,
+                config.RIGHT_SHOULDER_INDEX, config.RIGHT_ELBOW_INDEX, config.RIGHT_WRIST_INDEX,
+                config.NOSE_INDEX
+            ]
+            kpts_for_name_drawing = {idx: current_joints_2d_map_indexed.get(idx) for idx in indices_to_draw_names if current_joints_2d_map_indexed.get(idx) is not None}
+            
+            # draw_joints_with_names が kpts を numpy array (N,2) で受け取るなら合わせる
+            # そうでなく辞書 {idx: (x,y)} で良いならそのままでOK
+            # ここでは kpts_2d_pixels (numpy array) を渡すように修正
+            relevant_kpts_for_drawing_names = np.array([val for val in kpts_for_name_drawing.values() if val is not None])
+            if relevant_kpts_for_drawing_names.size > 0 :
+                 # draw_joints_with_names の kpts 引数は、(N,2)のnumpy配列を期待していると仮定
+                 # また、indices 引数は、その kpts 配列の中のどのインデックスのキーポイントに名前を描画するかを指定する
+                 # ちょっとややこしいので、単純にキーポイント毎に名前を描画する関数を用意した方が楽かも
+                 for idx, coords in kpts_for_name_drawing.items():
+                     if coords is not None:
+                         cv2.putText(frame_pose_display, config.KP_NAMES[idx], 
+                                     (int(coords[0])+5, int(coords[1])), 
+                                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, config.GREEN, 1)
+                         cv2.circle(frame_pose_display, (int(coords[0]), int(coords[1])), 3, config.RED, -1)
+
+
+            # 頭部姿勢推定と軌跡描画 (元のコードから流用)
+            nose_2d = current_joints_2d_map_indexed.get(config.NOSE_INDEX)
+            left_eye_2d = current_joints_2d_map_indexed.get(config.LEFT_EYE_INDEX)
+            right_eye_2d = current_joints_2d_map_indexed.get(config.RIGHT_EYE_INDEX)
+
+            if nose_2d is not None and left_eye_2d is not None and right_eye_2d is not None:
+                pitch, yaw = pose_estimate.calculate_head_pose(left_eye_2d, right_eye_2d, nose_2d)
+                screen_x, screen_y = pose_estimate.calculate_screen_point(pitch, yaw, config.SCREEN_DISTANCE)
+
+                img_h, img_w = frame_pose_display.shape[:2]
+                traj_x = int((screen_x + 1) * img_w / 2)
+                traj_y = int((1 - screen_y) * img_h / 2) # Y軸反転
+                trajectory.append((traj_x, traj_y))
+
+                if len(trajectory) > config.TRAIL_LENGTH:
+                    trajectory.pop(0)
+                
+                # 軌跡描画 (元の draw_artistic_trail のようなものがあれば)
+                for i in range(1, len(trajectory)):
+                    if trajectory[i-1] is None or trajectory[i] is None:
+                        continue
+                    cv2.line(frame_pose_display, trajectory[i-1], trajectory[i], config.CYAN, 2)
+
+
+                cv2.putText(frame_pose_display, f"Pitch: {pitch:.1f}  Yaw: {yaw:.1f}", (20, 40),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
+                cv2.putText(frame_pose_display, f"Screen: X={screen_x:.2f}m, Y={screen_y:.2f}m", (20, 80),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2)
+
+
+            # 最初の1人処理したらループ抜ける (複数人対応しない場合)
+            break 
+        
+        # 1フレーム分の処理が完了 (複数人検出されても、最初の1人のデータのみ current_frame_3d_data に格納)
+        # `pseudo_3d_data` はリストのリストではなく、フレーム毎のNumPy配列のリストにする
+        # 各要素は (num_joints, 3) の形状を持つ配列
+        if any(d is not None for d in current_frame_3d_data): # 有効な3Dデータがある場合のみ追加
+             # np.arrayに変換して保存
+             # pseudo_3d_data.append(np.array(current_frame_3d_data)) # これだと current_frame_3d_data が list of np.array の場合に dtype=object になる
+             # 各要素がnp.array([x,y,z])またはnp.array([nan,nan,nan])であることを確認
+             save_data = []
+             for joint_data in current_frame_3d_data:
+                 if isinstance(joint_data, np.ndarray) and joint_data.shape == (3,):
+                     save_data.append(joint_data)
+                 else: # 予期せぬデータやNoneの場合はnanで埋める
+                     save_data.append(np.array([np.nan, np.nan, np.nan]))
+             # pseudo_3d_data.append(np.array(save_data, dtype=np.float32)) # npy保存用リスト
+
+
+        # --- 3D座標の表示 (例: 左手首) ---
+        lwrist_idx = config.LEFT_WRIST_INDEX
+        lwrist_3d = estimated_3d_coords_map.get(lwrist_idx) if 'estimated_3d_coords_map' in locals() else None
+        if lwrist_3d is not None:
+            cv2.putText(frame_pose_display, 
+                        f"L_Wrist 3D (mm): X={lwrist_3d[0]:.0f} Y={lwrist_3d[1]:.0f} Z={lwrist_3d[2]:.0f}",
+                        (20, img_h - 20), cv2.FONT_HERSHEY_SIMPLEX, 0.6, config.MAGENTA, 2)
+        # else:
+        #     cv2.putText(frame_pose_display, "L_Wrist 3D: N/A", (20, img_h - 20), 
+        #                 cv2.FONT_HERSHEY_SIMPLEX, 0.6, config.MAGENTA, 2)
+
+        cv2.imshow("Pose Estimation with 3D", frame_pose_display)
+        
+        frame_id_counter += 1 # フレームIDをインクリメント
+
+        #フレーム処理時間の計算
+        frame_processing_time = time.time() - start_time_frame_processing
+        if not start_measurement:
+            frame_count += 1
+            if frame_count >= WARMUP_FRAME:
+                print("Warming up complete. Starting FPS measurement.")
+                start_measurement = True
+                frame_count = 0 # FPS計測用にリセット
+                total_time = 0
+        else:
+            total_time += frame_processing_time
+            frame_count += 1
+
+        key = cv2.waitKey(10) # 10ms待機
+        if key == ord('q'):
+            print("Quit key pressed.")
+            break
+        elif key == ord('c'):
+            trajectory = []
+            print("Trajectory cleared.")
+
+    # --- ループ終了後の処理 ---
+    print("Main loop finished.")
+    
+    # 画像サイズ取得 (ループ内で取得できなかった場合のフォールバック)
+    if 'img_w' not in locals() or 'img_h' not in locals():
+        if frame is not None: # 最後のフレームがNoneでなければ
+            img_h, img_w = frame.shape[:2]
+            print(f"Final image size: Width = {img_w}, Height = {img_h}")
+        else: # フレームが一度も取得できなかった場合
+            print("No frames were processed to determine image size.")
+
+
+    if start_measurement and frame_count > 0 and total_time > 0:
+        average_fps = frame_count / total_time
+        print(f"Average FPS: {average_fps:.2f} (over {frame_count} frames, total time {total_time:.2f}s)")
+    else:
+        print("FPS measurement was not performed or insufficient data.")
+    
+    # # pseudo_3d_data の保存 (npy形式)
+    # if pseudo_3d_data: # データがあれば保存
+    #     try:
+    #         # 各フレームのデータが同じ形状であることを確認し、スタックする
+    #         # (num_frames, num_joints, 3) の形状のNumpy配列として保存
+    #         # ただし、フレーム毎に関節数が変わる場合はこの方法は使えない
+    #         # current_frame_3d_data は常に固定長 (len(config.KP_NAMES)) なので大丈夫なはず
+    #         save_array = np.array(pseudo_3d_data, dtype=np.float32)
+    #         np.save("pseudo_3d_coordinates_all_frames.npy", save_array)
+    #         print(f"3D coordinate data saved to pseudo_3d_coordinates_all_frames.npy (shape: {save_array.shape})")
+    #     except Exception as e:
+    #         print(f"Error saving pseudo_3d_data to .npy: {e}")
+    #         print("Data might be ragged. Consider saving as a list of arrays or in a different format.")
+    # else:
+    #     print("No pseudo_3d_data was collected to save.")
+
+
+    csv_file_2d.close()
+    csv_file_3d.close()
+    print("CSV files closed.")
+
+    # camera_handler にスレッド終了を通知する方法があればそれも呼び出す
+    # 例: frame_queue.put(None) を camera_handler 側で検知してループを抜けるなど
+    if cap is not None: # capが初期化されていれば
+        # camera_handler.stop_camera_thread() # もしそのような関数があれば
+        # スレッドがデーモンなので、メインスレッド終了時に自動終了するが、
+        # リソース解放は明示的に行うのが望ましい
+        if hasattr(cap, 'stop_acquisition') and callable(getattr(cap, 'stop_acquisition')):
+            cap.stop_acquisition()
+        if hasattr(cap, 'close_device') and callable(getattr(cap, 'close_device')):
+            cap.close_device()
+        print("Camera resources released.")
+        
+    cv2.destroyAllWindows()
+    print("OpenCV windows destroyed.")
+    print("Program finished.")
+
+if __name__ == "__main__":
+    # PyTorchのマルチプロセッシングに関する警告を避ける (Windowsで必要になる場合がある)
+    # torch.multiprocessing.set_start_method('spawn', force=True)
+    main()
+
+
+import numpy as np
+
+# estimate_depth_from_2d_joints と estimate_3d_point_from_calibration は
+# 外部で定義されていると仮定します。
+# 以下はダミーの定義です（実際のプロジェクトのものを参照してください）
+def estimate_depth_from_2d_joints(joint1_2d, joint2_2d, real_dist_mm, camera_matrix):
+    # この関数は、2つの2D関節座標、それらの間の実際の距離、カメラ行列から
+    # そのセグメントの深度(Z値)を推定するものです。
+    # ここでは仮の値を返します。
+    # print(f"Dummy estimate_depth_from_2d_joints called with {joint1_2d}, {joint2_2d}, {real_dist_mm}")
+    # 実際の計算ロジックをここに実装する必要があります。
+    # 例: 2Dでのピクセル距離と実際の距離、焦点距離からZを計算
+    fx = camera_matrix[0,0]
+    pixel_dist = np.linalg.norm(np.array(joint1_2d) - np.array(joint2_2d))
+    if pixel_dist == 0:
+        return 1e7 # ゼロ除算を避ける
+    # 非常に単純化したZの推定（実際にはより複雑な計算が必要です）
+    estimated_Z = (fx * real_dist_mm) / pixel_dist if pixel_dist > 0 else 1e7
+    return estimated_Z
+
+def estimate_3d_point_from_calibration(px, py, fx, fy, cx, cy, Z_estimate, camera_matrix):
+    # この関数は、2D画像座標(px, py)、カメラの内部パラメータ(fx, fy, cx, cy)、
+    # および推定された深度(Z_estimate)から3D座標(X,Y,Z)を計算します。
+    # camera_matrix引数は、関数定義によっては不要な場合もありますが、
+    # エラーメッセージに基づき含めています。
+    # print(f"Dummy estimate_3d_point_from_calibration called with {px}, {py}, {fx}, {fy}, {cx}, {cy}, {Z_estimate}")
+    X = (px - cx) * Z_estimate / fx
+    Y = (py - cy) * Z_estimate / fy
+    Z = Z_estimate
+    return np.array([X, Y, Z])
+# ここまでダミー定義
+
+def get_all_joints_3d_coordinates(
+        joints_2d_map_indexed,      #例: {0:[x, y], 1:[x, y], ...} (インデックスがキー)
+        bone_definitions_named,   #例:[("LEFT_SHOULDER", "LEFT_ELBOW", "UPPER_ARM_LENGTH"),...]
+        real_lengths_map,   #例:{"UPPER_ARM_LENGTH":300, ...}
+        camera_matrix,
+        kp_names_map        #例:config.KP_NAMES (idx -> name)
+):
+    """
+    全ての関節の3D座標を推定する関数。
+
+    Args:
+        joints_2d_map_indexed (dict): 関節インデックスをキー、2D座標 (x,y)またはNoneを値とする辞書。
+        bone_definitions_named (list): (関節名1, 関節名2, 長さ名) のタプルリスト。
+                                 関節名1と関節名2で骨セグメントを定義し、その長さを長さ名で参照。
+        real_lengths_map (dict): 長さ名をキー、実際の長さ(mm)を値とする辞書。
+        camera_matrix (np.ndarray): カメラ内部パラメータ行列。
+        kp_names_map (dict): 関節インデックスをキー、関節名を値とする辞書。
+
+    Returns:
+        tuple: (
+            joints_3d_map_indexed (dict): 関節インデックスをキー、3D座標 [X,Y,Z]またはNoneを値とする辞書,
+            joint_final_Z_values_indexed (dict): 関節インデックスをキー、推定されたZ値またはエラー値を値とする辞書
+        )
+    """
+    ERROR_Z_THRESHOLD = 1e7 - 1 # これより大きいZ値はエラーとみなす閾値
+
+    # 関節名をインデックスに、インデックスを関節名に変換する辞書を作成
+    # kp_names_map は idx -> name なので、idx_to_name はそのまま
+    # name_to_idx を作成
+    name_to_idx = {v: k for k, v in kp_names_map.items()}
+
+    # camera_matrix から fx, fy, cx, cy を取得 (ステップ3で使うため先頭で定義)
+    fx = camera_matrix[0, 0]
+    fy = camera_matrix[1, 1]
+    cx = camera_matrix[0, 2]
+    cy = camera_matrix[1, 2]
+
+    # 1. 各セグメントのZ値を計算し、各関節にZ値の候補を紐付ける
+    joint_Z_candidates_indexed = {} # { joint_idx: [Z候補1, Z候補2, ...], ... }
+
+    for joint1_name, joint2_name, length_name in bone_definitions_named:
+        joint1_idx = name_to_idx.get(joint1_name)
+        joint2_idx = name_to_idx.get(joint2_name)
+
+        if joint1_idx is None or joint2_idx is None:
+            # print(f"Warning: Joint name not found in kp_names_map. Skipping bone: {joint1_name}-{joint2_name}")
+            continue
+        joint1_2d = joints_2d_map_indexed.get(joint1_idx)
+        joint2_2d = joints_2d_map_indexed.get(joint2_idx)
+        real_dist_mm = real_lengths_map.get(length_name)
+
+        if joint1_2d is not None and joint2_2d is not None and real_dist_mm is not None:
+            # 座標が(0,0)でないことを確認 (YOLOv8 keypoints は信頼度が低い場合 (0,0) になることがある)
+            if np.all(np.array(joint1_2d) == 0) or np.all(np.array(joint2_2d) == 0):
+                segment_Z = 1e7 # 無効な座標の場合はエラーZ
+            else:
+                segment_Z = estimate_depth_from_2d_joints(joint1_2d, joint2_2d, real_dist_mm, camera_matrix)
+            
+            # このセグメントZを、構成する両方の関節のZ値候補として追加
+            if segment_Z <= ERROR_Z_THRESHOLD: # 有効なZ値のみ追加
+                for joint_idx_candidate in [joint1_idx, joint2_idx]:
+                    if joint_idx_candidate not in joint_Z_candidates_indexed:
+                        joint_Z_candidates_indexed[joint_idx_candidate] = []
+                    joint_Z_candidates_indexed[joint_idx_candidate].append(segment_Z)
+    
+    # 2. 各関節の最終的なZ値を決定
+    joint_final_Z_values_indexed = {} # { joint_idx: 最終Z値, ... }
+    # bone_definitions_named に含まれるすべての関節インデックスを取得
+    all_involved_joint_indices = set()
+    for j1_name, j2_name, _ in bone_definitions_named:
+        idx1 = name_to_idx.get(j1_name)
+        idx2 = name_to_idx.get(j2_name)
+        if idx1 is not None: all_involved_joint_indices.add(idx1)
+        if idx2 is not None: all_involved_joint_indices.add(idx2)
+    
+    # `joints_2d_map_indexed` に存在するが `bone_definitions_named` には直接関与しないキーポイントも考慮
+    # (例: 鼻など、骨の端点ではないが3D位置が欲しい場合)
+    # ただし、現在のロジックではZ候補は骨からしか来ないため、
+    # 骨に関与しない関節はZ候補が得られない。
+    # 必要であれば、これらの関節のZ値を別途推定する方法を考える必要がある。
+    # 現状は、all_involved_joint_indices に含まれる関節に対してのみZ値を計算。
+    # joints_2d_map_indexed の全キーを対象にエラー値で初期化し、計算できたものだけ更新する形も考えられる。
+
+    for joint_idx in kp_names_map.keys(): # 全ての定義済みキーポイントに対して処理
+        if joint_idx in joint_Z_candidates_indexed and joint_Z_candidates_indexed[joint_idx]:
+            valid_Zs = [z for z in joint_Z_candidates_indexed[joint_idx] if z <= ERROR_Z_THRESHOLD]
+            if valid_Zs:
+                joint_final_Z_values_indexed[joint_idx] = np.mean(valid_Zs)
+            else:
+                joint_final_Z_values_indexed[joint_idx] = 1e7 
+        else:
+            # Z候補がない場合 (骨の定義に関わらない関節点など)
+            joint_final_Z_values_indexed[joint_idx] = 1e7
+
+    # 3. 各関節の2D座標と決定されたZ値から3D座標を計算
+    joints_3d_map_indexed = {} # { joint_idx: [X,Y,Z] or None, ... }
+    for joint_idx, joint_2d_coords in joints_2d_map_indexed.items(): # 元の2Dキーポイントすべてに対して処理
+        if joint_2d_coords is None or np.all(np.array(joint_2d_coords) == 0):
+            joints_3d_map_indexed[joint_idx] = None
+            # joint_final_Z_values_indexed には既にエラー値が入っているか、このループで設定される
+            if joint_idx not in joint_final_Z_values_indexed: #念のため
+                 joint_final_Z_values_indexed[joint_idx] = 1e7
+            continue
+
+        px, py = joint_2d_coords
+        estimated_Z = joint_final_Z_values_indexed.get(joint_idx, 1e7) # Z値がなければエラー値
+
+        if estimated_Z <= ERROR_Z_THRESHOLD:
+            # ★★★ 修正箇所 ★★★
+            # estimate_3d_point_from_calibration の呼び出しに fx, fy, cx, cy を追加
+            joints_3d_map_indexed[joint_idx] = estimate_3d_point_from_calibration(
+                px,            # 2D x座標
+                py,            # 2D y座標
+                fx,            # 焦点距離 x
+                fy,            # 焦点距離 y
+                cx,            # 光学中心 x
+                cy,            # 光学中心 y
+                estimated_Z,   # 推定深度 Z
+                camera_matrix  # カメラ行列 (関数の定義による)
+            )
+        else:
+            joints_3d_map_indexed[joint_idx] = None
+            # joint_final_Z_values_indexed にはエラー値がそのまま入っている
+            
+    # joints_3d_map_indexed と joint_final_Z_values_indexed のキーが kp_names_map の全キーを網羅するようにする
+    for kp_idx in kp_names_map.keys():
+        if kp_idx not in joints_3d_map_indexed:
+            joints_3d_map_indexed[kp_idx] = None
+        if kp_idx not in joint_final_Z_values_indexed:
+            joint_final_Z_values_indexed[kp_idx] = 1e7
+
+    return joints_3d_map_indexed, joint_final_Z_values_indexed
